@@ -17,6 +17,7 @@ import html
 import time
 from typing import Dict, Optional
 
+from aiogram import Bot
 from loguru import logger
 from pyrogram import Client, filters
 from pyrogram.enums import ChatType, ChatMemberStatus, ParseMode
@@ -54,10 +55,28 @@ from app.utils.emojis import (
 START_WORDS = {"start", "tag", "metka", "boshla", "/start", "/tag", "/metka"}
 STOP_WORDS = {"stop", "to'xtat", "toxtat", "/stop", "/tagstop", "/metkastop"}
 
-# Faol tag joblar: {chat_id: {"job_id": int, "session_id": int, "triggered_by": int}}
+# Faol tag joblar: {chat_id: {"job_id": int, "session_id": int, "user_telegram_id": int, "triggered_by": int}}
 _active_userbot_jobs: Dict[int, dict] = {}
 # Faol listener klientlar: {session_id: Client}
 _listener_clients: Dict[int, Client] = {}
+
+
+async def _send_pm_to_user(user_id: int, text: str) -> None:
+    """Foydalanuvchining bot shaxsiyiga (@wultrabot PM) xabar yuboradi."""
+    if not user_id:
+        return
+    try:
+        bot = Bot(token=settings.bot_token)
+        try:
+            await bot.send_message(
+                chat_id=user_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
+        finally:
+            await bot.session.close()
+    except Exception as e:
+        logger.debug(f"Bot shaxsiyiga xabar yuborishda xatolik (user_id={user_id}): {e}")
 
 
 def _is_start(text: str | None) -> bool:
@@ -114,17 +133,18 @@ async def _on_group_message(client: Client, message: PyMessage) -> None:
     if _is_stop(text):
         if chat_id in _active_userbot_jobs:
             active_info = _active_userbot_jobs[chat_id]
-            # Faqat metkani bajarayotgan va ishlatayotgan userbot to'xtatish xabarini chiqaradi
+            # Faqat metkani bajarayotgan userbot to'xtatish haqida shaxsiy botga xabar yuboradi
             if session_id == active_info.get("session_id"):
                 request_cancel(active_info["job_id"])
-                try:
-                    await client.send_message(
-                        chat_id,
-                        f"{PE_STOP} <b>Metka jarayoni to'xtatilmoqda...</b>",
-                        parse_mode=ParseMode.HTML,
+                user_tg_id = active_info.get("user_telegram_id")
+                if user_tg_id:
+                    asyncio.create_task(
+                        _send_pm_to_user(
+                            user_tg_id,
+                            f"{PE_STOP} <b>Guruhdagi metka jarayoni to'xtatildi!</b>\n\n"
+                            f"{PE_USERS} Guruh: <b>{html.escape(message.chat.title or '')}</b>",
+                        )
                     )
-                except Exception:
-                    pass
         return
 
     # 2. Start buyrug'i
@@ -171,9 +191,11 @@ async def _on_group_message(client: Client, message: PyMessage) -> None:
         _active_userbot_jobs[chat_id] = {
             "job_id": tag_job.id,
             "session_id": user_session.id,
+            "user_telegram_id": db_user.telegram_id,
             "triggered_by": from_user_id,
         }
         job_id = tag_job.id
+        user_tg_id = db_user.telegram_id
 
     custom_info = ""
     if custom_text:
@@ -181,42 +203,25 @@ async def _on_group_message(client: Client, message: PyMessage) -> None:
 
     mode_title = f"{PE_DICE} Turli so'zlar" if user_tag_mode == "words" else f"{PE_BULLET} Oddiy"
 
-    # Spamdan himoya va sifatni oshirish tavsiyasi
-    security_tip = (
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{PE_INFO} <b>Tavsiya va Spam Himoyasi:</b>\n"
-        f"<i>Tag tezligini oshirish, xabarlarni avtomatik tozalash va "
-        f"hisobingizni cheklovlardan himoyalash uchun botimizni (@{settings.bot_username}) "
-        f"guruhga admin qilib qo'shish tavsiya etiladi.</i>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-    )
-
-    header_msg = (
-        f"{PE_TAG} <b>Tag jarayoni boshlandi!</b>\n\n"
+    pm_header = (
+        f"{PE_TAG} <b>Guruhda metka jarayoni boshlandi!</b>\n\n"
+        f"{PE_USERS} Guruh: <b>{html.escape(message.chat.title or '')}</b>\n"
         f"{custom_info}"
         f"{PE_HOURGLASS} A'zolar ro'yxati yuklanmoqda...\n"
         f"{PE_CHART} Uslub: <b>{mode_title}</b> ({batch_size} talik) | Tarif: <b>{plan.title()}</b>\n\n"
-        f"{security_tip}"
-        f"{PE_STOP} To'xtatish: <b>stop</b> yoki <b>/tagstop</b>"
+        f"{PE_STOP} Guruhda to'xtatish uchun: <b>stop</b> yoki <b>/tagstop</b> deb yozing."
     )
 
-    sent_status = None
-    try:
-        sent_status = await client.send_message(
-            chat_id,
-            header_msg,
-            parse_mode=ParseMode.HTML,
-        )
-    except Exception as e:
-        logger.error(f"Status xabar yuborishda xatolik: {e}")
+    # Guruhga ortiqcha ma'lumot yubormasdan, FAKAT foydalanuvchining bot shaxsiyiga PM yuboriladi!
+    asyncio.create_task(_send_pm_to_user(user_tg_id, pm_header))
 
     asyncio.create_task(
-        _run_userbot_tag_background(client, job_id, chat_id, sent_status)
+        _run_userbot_tag_background(client, job_id, chat_id, user_tg_id)
     )
 
 
-async def _run_userbot_tag_background(client: Client, job_id: int, chat_id: int, status_msg: Optional[PyMessage]) -> None:
-    """Fonda metkani bajarish va yakuniy xabar berish."""
+async def _run_userbot_tag_background(client: Client, job_id: int, chat_id: int, user_tg_id: int) -> None:
+    """Fonda metkani bajarish va bot shaxsiyiga yakuniy xabar berish."""
     start_time = time.monotonic()
     try:
         async with async_session_factory() as session:
@@ -231,31 +236,28 @@ async def _run_userbot_tag_background(client: Client, job_id: int, chat_id: int,
 
             if job.status == TagJobStatus.COMPLETED:
                 result_text = (
-                    f"{PE_CHECK} <b>Tag yakunlandi!</b>\n\n"
+                    f"{PE_CHECK} <b>Guruhdagi metka yakunlandi!</b>\n\n"
+                    f"{PE_USERS} Guruh: <b>{html.escape(job.chat_title)}</b>\n"
                     f"{PE_USERS} Tag qilingan: <b>{job.tagged_count}/{job.total_members}</b>\n"
                     f"{PE_CLOCK} Sarflangan vaqt: <b>{elapsed}s</b>\n\n"
                     f"{PE_BROOM} Xabarlar 10 daqiqadan so'ng avtomatik tozalanadi."
                 )
             elif job.status == TagJobStatus.CANCELLED:
                 result_text = (
-                    f"{PE_STOP} <b>Tag to'xtatildi!</b>\n\n"
+                    f"{PE_STOP} <b>Guruhdagi metka to'xtatildi!</b>\n\n"
+                    f"{PE_USERS} Guruh: <b>{html.escape(job.chat_title)}</b>\n"
                     f"{PE_USERS} Tag qilingan: <b>{job.tagged_count}/{job.total_members}</b>\n"
                     f"{PE_CLOCK} Sarflangan vaqt: <b>{elapsed}s</b>"
                 )
             else:
                 result_text = (
-                    f"{PE_CROSS} <b>Tag jarayonida to'xtalish:</b>\n"
+                    f"{PE_CROSS} <b>Guruhdagi metkada to'xtalish:</b>\n"
+                    f"Guruh: <b>{html.escape(job.chat_title)}</b>\n"
                     f"{detail_msg}\n\n"
                     f"{PE_USERS} Tag qilingan: <b>{job.tagged_count}/{job.total_members}</b>"
                 )
 
-            try:
-                if status_msg:
-                    await status_msg.edit_text(result_text, parse_mode=ParseMode.HTML)
-                else:
-                    await client.send_message(chat_id, result_text, parse_mode=ParseMode.HTML)
-            except Exception as e:
-                logger.debug(f"Status yangilash xatosi: {e}")
+            await _send_pm_to_user(user_tg_id, result_text)
     except Exception as e:
         logger.error(f"Userbot tag background xatoligi: {e}")
     finally:
