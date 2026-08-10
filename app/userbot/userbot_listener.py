@@ -54,8 +54,8 @@ from app.utils.emojis import (
 START_WORDS = {"start", "tag", "metka", "boshla", "/start", "/tag", "/metka"}
 STOP_WORDS = {"stop", "to'xtat", "toxtat", "/stop", "/tagstop", "/metkastop"}
 
-# Faol tag joblar: {chat_id: tag_job_id}
-_active_userbot_jobs: Dict[int, int] = {}
+# Faol tag joblar: {chat_id: {"job_id": int, "session_id": int, "triggered_by": int}}
+_active_userbot_jobs: Dict[int, dict] = {}
 # Faol listener klientlar: {session_id: Client}
 _listener_clients: Dict[int, Client] = {}
 
@@ -98,50 +98,45 @@ async def _on_group_message(client: Client, message: PyMessage) -> None:
     if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
 
+    session_id = getattr(client, "_session_id", None)
+    if not session_id:
+        return
+
     chat_id = message.chat.id
     text = message.text.strip()
+
+    from_user_id = message.from_user.id if message.from_user else 0
+    me_user = getattr(client, "me", None)
+    me_id = me_user.id if me_user else None
+    is_self = (me_id is not None and me_id == from_user_id)
 
     # 1. Stop buyrug'i
     if _is_stop(text):
         if chat_id in _active_userbot_jobs:
-            job_id = _active_userbot_jobs[chat_id]
-            request_cancel(job_id)
-            try:
-                await client.send_message(
-                    chat_id,
-                    f"{PE_STOP} <b>Metka jarayoni to'xtatilmoqda...</b>",
-                    parse_mode=ParseMode.HTML,
-                )
-            except Exception:
-                pass
+            active_info = _active_userbot_jobs[chat_id]
+            # Faqat metkani bajarayotgan va ishlatayotgan userbot to'xtatish xabarini chiqaradi
+            if session_id == active_info.get("session_id"):
+                request_cancel(active_info["job_id"])
+                try:
+                    await client.send_message(
+                        chat_id,
+                        f"{PE_STOP} <b>Metka jarayoni to'xtatilmoqda...</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
         return
 
     # 2. Start buyrug'i
     if not _is_start(text):
         return
 
+    # MUKAMMAL SHART: Faqat xabar yozgan foydalanuvchining o'z hisobi (userbot'i) buyruqni bajaradi!
+    if not is_self:
+        return
+
     if chat_id in _active_userbot_jobs:
         return  # Allaqachon ushbu guruhda metka ishlamoqda
-
-    # Hisobning guruhdagi adminlik huquqini tekshirish
-    try:
-        me = await client.get_chat_member(chat_id, "me")
-        is_admin = me.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
-    except Exception as e:
-        logger.debug(f"Admin huquqi tekshirish: {e}")
-        is_admin = False
-
-    from_user_id = message.from_user.id if message.from_user else 0
-    me_user = getattr(client, "me", None)
-    is_self = (me_user and me_user.id == from_user_id)
-
-    # Shart: hisob guruhda admin bo'lsa yoki buyruqni hisob egasi o'zi yozgan bo'lsa
-    if not is_admin and not is_self:
-        return
-
-    session_id = getattr(client, "_session_id", None)
-    if not session_id:
-        return
 
     async with async_session_factory() as session:
         user_session = await session.get(UserSession, session_id)
@@ -173,7 +168,11 @@ async def _on_group_message(client: Client, message: PyMessage) -> None:
         )
         session.add(tag_job)
         await session.flush()
-        _active_userbot_jobs[chat_id] = tag_job.id
+        _active_userbot_jobs[chat_id] = {
+            "job_id": tag_job.id,
+            "session_id": user_session.id,
+            "triggered_by": from_user_id,
+        }
         job_id = tag_job.id
 
     custom_info = ""
