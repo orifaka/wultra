@@ -22,7 +22,7 @@ from app.config import settings
 from app.db.models.user import User
 from app.db.models.tag_job import TagJob, TagJobStatus
 from app.services.user_service import get_active_sessions, get_user_active_plan
-from app.services.tag_words_service import get_user_tag_words
+from app.services.tag_words_service import get_user_tag_words, serialize_words
 from app.userbot.client_manager import get_client
 from app.userbot.tag_engine import run_tag_job, request_cancel
 from app.utils.emojis import (
@@ -179,7 +179,7 @@ async def handle_start_tag(message: Message, session: AsyncSession, db_user: Use
         jitter_max=3.5,
         custom_text=custom_text,
         tag_mode=user_tag_mode,
-        words_list=user_words,
+        words_list=serialize_words(user_words),
     )
     session.add(tag_job)
     await session.flush()

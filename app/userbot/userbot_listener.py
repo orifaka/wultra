@@ -29,7 +29,7 @@ from app.db.models.user import User
 from app.db.models.user_session import UserSession, SessionStatus
 from app.db.models.tag_job import TagJob, TagJobStatus
 from app.db.session import async_session_factory
-from app.services.tag_words_service import get_user_tag_words
+from app.services.tag_words_service import get_user_tag_words, serialize_words
 from app.services.user_service import get_user_active_plan
 from app.userbot.tag_engine import run_tag_job, request_cancel
 from app.utils.encryption import decrypt_session
@@ -169,7 +169,7 @@ async def _on_group_message(client: Client, message: PyMessage) -> None:
             jitter_max=4.0,
             custom_text=custom_text,
             tag_mode=user_tag_mode,
-            words_list=user_words,
+            words_list=serialize_words(user_words),
         )
         session.add(tag_job)
         await session.flush()
