@@ -1,0 +1,31 @@
+# ============================================================
+#  .gitignore — SaaS Telegram Bot
+# ============================================================
+
+# Muhit
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Sessiya fayllar (juda maxfiy!)
+sessions/
+*.session
+*.session-journal
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Alembic
+alembic/versions/*.pyc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log

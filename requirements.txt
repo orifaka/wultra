@@ -1,0 +1,38 @@
+# ============================================================
+# SaaS Telegram Bot — requirements.txt
+# ============================================================
+# Asosiy bot framework
+# ------------------------------------------------------------
+aiogram==3.15.0                  # Telegram Bot API — asinxron framework
+pyrogram==2.0.106                # MTProto Userbot (sessiya boshqaruvi)
+tgcrypto==1.2.5                  # Pyrogram uchun tezkor kriptografiya
+
+# ============================================================
+# Ma'lumotlar bazasi (PostgreSQL + SQLAlchemy 2.0 Async)
+# ------------------------------------------------------------
+sqlalchemy[asyncio]==2.0.36      # ORM — async rejim
+aiosqlite==0.20.0                # SQLite asinxron drayver
+alembic==1.14.1                  # Ma'lumotlar bazasi migratsiyalari
+greenlet==3.1.1                  # SQLAlchemy async uchun kerak
+
+# ============================================================
+# Kesh va Navbat (Redis)
+# ------------------------------------------------------------
+redis[hiredis]==5.2.1            # Redis klient (aioredis o'rniga — rasmiy)
+celery==5.4.0                    # Vazifalar navbati (broadcast, cleanup)
+
+# ============================================================
+# Rejalashtirilgan vazifalar
+# ------------------------------------------------------------
+apscheduler==3.10.4              # Cron-like job scheduler
+
+# ============================================================
+# Yordamchi kutubxonalar
+# ------------------------------------------------------------
+pydantic==2.9.2                  # Ma'lumotlar validatsiyasi va sozlamalar
+pydantic-settings==2.6.1         # .env fayldan konfiguratsiya o'qish
+python-dotenv==1.0.1             # .env fayl qo'llab-quvvatlashi
+loguru==0.7.3                    # Professional logging
+psutil==6.1.1                    # Admin panel — CPU / RAM metrikalari
+pytz==2024.2                     # Vaqt zonalari (Asia/Tashkent)
+cryptography==44.0.0             # Session fayllarni shifrlash

@@ -1,0 +1,337 @@
+# ============================================================
+#  app/userbot/userbot_listener.py — Userbot avtonom guruh eshituvchi
+# ============================================================
+"""
+Ulangan hisoblar (Userbot) guruhlardagi 'start', '/tag', 'metka' va 'stop'
+buyruqlarini bot guruhga qo'shilmagan bo'lsa ham avtonom tarzda ushlaydi.
+
+Shartlar:
+1. Hisob o'sha guruhda ADMIN bo'lsa (yoki hisob egasi o'zi buyruq bersa).
+2. Bot guruhda bo'lmagan holatlarda tag boshlanishida botni guruhga qo'shish
+   maslahati va spamga qarshi himoya tavsiyasi avtomatik taqdim etiladi.
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import time
+from typing import Dict, Optional
+
+from loguru import logger
+from pyrogram import Client, filters
+from pyrogram.enums import ChatType, ChatMemberStatus, ParseMode
+from pyrogram.handlers import MessageHandler
+from pyrogram.types import Message as PyMessage
+from sqlalchemy import select
+
+from app.config import settings
+from app.db.models.user import User
+from app.db.models.user_session import UserSession, SessionStatus
+from app.db.models.tag_job import TagJob, TagJobStatus
+from app.db.session import async_session_factory
+from app.services.tag_words_service import get_user_tag_words
+from app.services.user_service import get_user_active_plan
+from app.userbot.tag_engine import run_tag_job, request_cancel
+from app.utils.encryption import decrypt_session
+from app.utils.emojis import (
+    PE_TAG,
+    PE_CHAT,
+    PE_HOURGLASS,
+    PE_CHART,
+    PE_DICE,
+    PE_BULLET,
+    PE_STOP,
+    PE_CHECK,
+    PE_USERS,
+    PE_BROOM,
+    PE_CROSS,
+    PE_WARNING,
+    PE_INFO,
+    PE_CLOCK,
+    PE_STAR,
+)
+
+START_WORDS = {"start", "tag", "metka", "boshla", "/start", "/tag", "/metka"}
+STOP_WORDS = {"stop", "to'xtat", "toxtat", "/stop", "/tagstop", "/metkastop"}
+
+# Faol tag joblar: {chat_id: tag_job_id}
+_active_userbot_jobs: Dict[int, int] = {}
+# Faol listener klientlar: {session_id: Client}
+_listener_clients: Dict[int, Client] = {}
+
+
+def _is_start(text: str | None) -> bool:
+    if not text:
+        return False
+    clean = text.strip().lower()
+    first_word = clean.split()[0].split("@")[0]
+    return first_word in START_WORDS
+
+
+def _is_stop(text: str | None) -> bool:
+    if not text:
+        return False
+    clean = text.strip().lower()
+    first_word = clean.split()[0].split("@")[0]
+    return first_word in STOP_WORDS
+
+
+def _extract_custom_text(raw_text: str | None) -> str:
+    if not raw_text:
+        return ""
+    text = raw_text.strip()
+    parts = text.split(maxsplit=1)
+    if len(parts) > 1:
+        custom = parts[1].strip()
+        if (custom.startswith('"') and custom.endswith('"')) or (custom.startswith("'") and custom.endswith("'")):
+            custom = custom[1:-1].strip()
+        elif (custom.startswith('«') and custom.endswith('»')) or (custom.startswith('“') and custom.endswith('”')):
+            custom = custom[1:-1].strip()
+        return custom[:1000]
+    return ""
+
+
+async def _on_group_message(client: Client, message: PyMessage) -> None:
+    """Guruhda kelgan xabarlarni eshitish va tahlil qilish."""
+    if not message.text or not message.chat:
+        return
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+
+    chat_id = message.chat.id
+    text = message.text.strip()
+
+    # 1. Stop buyrug'i
+    if _is_stop(text):
+        if chat_id in _active_userbot_jobs:
+            job_id = _active_userbot_jobs[chat_id]
+            request_cancel(job_id)
+            try:
+                await client.send_message(
+                    chat_id,
+                    f"{PE_STOP} <b>Metka jarayoni to'xtatilmoqda...</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        return
+
+    # 2. Start buyrug'i
+    if not _is_start(text):
+        return
+
+    if chat_id in _active_userbot_jobs:
+        return  # Allaqachon ushbu guruhda metka ishlamoqda
+
+    # Hisobning guruhdagi adminlik huquqini tekshirish
+    try:
+        me = await client.get_chat_member(chat_id, "me")
+        is_admin = me.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    except Exception as e:
+        logger.debug(f"Admin huquqi tekshirish: {e}")
+        is_admin = False
+
+    from_user_id = message.from_user.id if message.from_user else 0
+    me_user = getattr(client, "me", None)
+    is_self = (me_user and me_user.id == from_user_id)
+
+    # Shart: hisob guruhda admin bo'lsa yoki buyruqni hisob egasi o'zi yozgan bo'lsa
+    if not is_admin and not is_self:
+        return
+
+    session_id = getattr(client, "_session_id", None)
+    if not session_id:
+        return
+
+    async with async_session_factory() as session:
+        user_session = await session.get(UserSession, session_id)
+        if not user_session or user_session.status != SessionStatus.ACTIVE:
+            return
+
+        db_user = await session.get(User, user_session.user_id)
+        if not db_user:
+            return
+
+        plan = await get_user_active_plan(session, db_user.id)
+        batch_size = db_user.tag_batch_size or 5
+        user_tag_mode = db_user.tag_mode or "standard"
+        user_words = get_user_tag_words(db_user.tag_words)
+        custom_text = _extract_custom_text(text)
+
+        tag_job = TagJob(
+            chat_id=chat_id,
+            chat_title=message.chat.title or "",
+            triggered_by=from_user_id,
+            session_id=user_session.id,
+            status=TagJobStatus.QUEUED,
+            batch_size=batch_size,
+            jitter_min=2.0,
+            jitter_max=4.0,
+            custom_text=custom_text,
+            tag_mode=user_tag_mode,
+            words_list=user_words,
+        )
+        session.add(tag_job)
+        await session.flush()
+        _active_userbot_jobs[chat_id] = tag_job.id
+        job_id = tag_job.id
+
+    custom_info = ""
+    if custom_text:
+        custom_info = f"{PE_CHAT} Xabar: <b>\"{html.escape(custom_text)}\"</b>\n\n"
+
+    mode_title = f"{PE_DICE} Turli so'zlar" if user_tag_mode == "words" else f"{PE_BULLET} Oddiy"
+
+    # Spamdan himoya va sifatni oshirish tavsiyasi
+    security_tip = (
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"{PE_INFO} <b>Tavsiya va Spam Himoyasi:</b>\n"
+        f"<i>Tag tezligini oshirish, xabarlarni avtomatik tozalash va "
+        f"hisobingizni cheklovlardan himoyalash uchun botimizni (@{settings.bot_username}) "
+        f"guruhga admin qilib qo'shish tavsiya etiladi.</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+    )
+
+    header_msg = (
+        f"{PE_TAG} <b>Tag jarayoni boshlandi!</b>\n\n"
+        f"{custom_info}"
+        f"{PE_HOURGLASS} A'zolar ro'yxati yuklanmoqda...\n"
+        f"{PE_CHART} Uslub: <b>{mode_title}</b> ({batch_size} talik) | Tarif: <b>{plan.title()}</b>\n\n"
+        f"{security_tip}"
+        f"{PE_STOP} To'xtatish: <b>stop</b> yoki <b>/tagstop</b>"
+    )
+
+    sent_status = None
+    try:
+        sent_status = await client.send_message(
+            chat_id,
+            header_msg,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        logger.error(f"Status xabar yuborishda xatolik: {e}")
+
+    asyncio.create_task(
+        _run_userbot_tag_background(client, job_id, chat_id, sent_status)
+    )
+
+
+async def _run_userbot_tag_background(client: Client, job_id: int, chat_id: int, status_msg: Optional[PyMessage]) -> None:
+    """Fonda metkani bajarish va yakuniy xabar berish."""
+    start_time = time.monotonic()
+    try:
+        async with async_session_factory() as session:
+            job = await session.get(TagJob, job_id)
+            if not job:
+                return
+
+            success, detail_msg = await run_tag_job(client, job, session)
+            await session.commit()
+
+            elapsed = round(time.monotonic() - start_time, 1)
+
+            if job.status == TagJobStatus.COMPLETED:
+                result_text = (
+                    f"{PE_CHECK} <b>Tag yakunlandi!</b>\n\n"
+                    f"{PE_USERS} Tag qilingan: <b>{job.tagged_count}/{job.total_members}</b>\n"
+                    f"{PE_CLOCK} Sarflangan vaqt: <b>{elapsed}s</b>\n\n"
+                    f"{PE_BROOM} Xabarlar 10 daqiqadan so'ng avtomatik tozalanadi."
+                )
+            elif job.status == TagJobStatus.CANCELLED:
+                result_text = (
+                    f"{PE_STOP} <b>Tag to'xtatildi!</b>\n\n"
+                    f"{PE_USERS} Tag qilingan: <b>{job.tagged_count}/{job.total_members}</b>\n"
+                    f"{PE_CLOCK} Sarflangan vaqt: <b>{elapsed}s</b>"
+                )
+            else:
+                result_text = (
+                    f"{PE_CROSS} <b>Tag jarayonida to'xtalish:</b>\n"
+                    f"{detail_msg}\n\n"
+                    f"{PE_USERS} Tag qilingan: <b>{job.tagged_count}/{job.total_members}</b>"
+                )
+
+            try:
+                if status_msg:
+                    await status_msg.edit_text(result_text, parse_mode=ParseMode.HTML)
+                else:
+                    await client.send_message(chat_id, result_text, parse_mode=ParseMode.HTML)
+            except Exception as e:
+                logger.debug(f"Status yangilash xatosi: {e}")
+    except Exception as e:
+        logger.error(f"Userbot tag background xatoligi: {e}")
+    finally:
+        _active_userbot_jobs.pop(chat_id, None)
+
+
+async def register_session_listener(session_id: int, encrypted_session: str) -> Optional[Client]:
+    """Bitta sessiya uchun fon tinglovchi (listener) yaratadi."""
+    if session_id in _listener_clients:
+        existing = _listener_clients[session_id]
+        if existing.is_connected:
+            return existing
+
+    session_string = decrypt_session(encrypted_session)
+    if not session_string:
+        return None
+
+    try:
+        client = Client(
+            name=f"listener_{session_id}",
+            api_id=settings.api_id,
+            api_hash=settings.api_hash,
+            session_string=session_string,
+            in_memory=True,
+            no_updates=False,
+        )
+        setattr(client, "_session_id", session_id)
+
+        # Guruh xabarlari uchun handler ulash
+        client.add_handler(
+            MessageHandler(_on_group_message, filters.group & filters.text)
+        )
+
+        await client.start()
+
+        # Peer keshini to'ldirish (Pyrogram update resolver xatolarini oldini oladi)
+        try:
+            async for _ in client.get_dialogs(limit=100):
+                pass
+        except Exception:
+            pass
+
+        logger.info(f"🎧 Userbot listener faollashdi: session_id={session_id}")
+        _listener_clients[session_id] = client
+        return client
+    except Exception as e:
+        logger.error(f"Listener ishga tushirishda xatolik (session {session_id}): {e}")
+        return None
+
+
+async def unregister_session_listener(session_id: int) -> None:
+    """Listenerni to'xtatish."""
+    client = _listener_clients.pop(session_id, None)
+    if client and client.is_connected:
+        try:
+            await client.stop()
+        except Exception:
+            pass
+
+
+async def start_all_session_listeners() -> None:
+    """Bot ishga tushganda barcha faol hisoblar uchun tinglovchilarni yoqish."""
+    async with async_session_factory() as session:
+        stmt = select(UserSession).where(UserSession.status == SessionStatus.ACTIVE)
+        result = await session.execute(stmt)
+        sessions = result.scalars().all()
+
+        for s in sessions:
+            try:
+                await register_session_listener(s.id, s.session_string)
+            except Exception as e:
+                logger.error(f"Session {s.id} listener xatoligi: {e}")
+
+
+async def stop_all_session_listeners() -> None:
+    """Barcha listenerlarni to'xtatish (shutdown)."""
+    for sid in list(_listener_clients.keys()):
+        await unregister_session_listener(sid)
